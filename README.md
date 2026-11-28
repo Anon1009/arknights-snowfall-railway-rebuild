@@ -44,6 +44,8 @@ python rebuild_planner.py .\game.json --screenshot .\screen.png
 
 以管理员权限运行 `python rebuild_app.py .\game.json`。打开小游戏后，在浮窗点击「开启」，按 `Ctrl+Shift+F10` 中断。浮窗日志保存在内存中。
 
+自动模式会定位当前截图中的牌面、按钮文字和关闭图标，再按识别出的画面区域映射到游戏窗口。它支持缩放、黑边和可识别的宽屏布局。窗口尺寸改变或目标无法可靠识别时会中止当前操作。
+
 ## 源码与发布
 
 | 文件 | 职责 |
@@ -51,6 +53,7 @@ python rebuild_planner.py .\game.json --screenshot .\screen.png
 | `rebuild_app.py` | 程序入口和资源定位 |
 | `rebuild_planner.py` | 游戏规则、路线搜索和模拟 |
 | `rebuild_vision.py` | 画面识别、输入和操作确认 |
+| `rebuild_control_glyphs.py` | 用于匹配按钮文字和关闭图标的字形掩模 |
 | `rebuild_overlay.py` | 置顶日志、启动和中断控制 |
 | `rebuild_icon_templates.py` | 从自备截图更新已有图标模板 |
 

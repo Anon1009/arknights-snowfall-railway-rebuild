@@ -599,7 +599,7 @@ def keep_visible_tasks(previous, current):
 def run_vision(args, configured, state, game=None):
     from PIL import Image
     from rebuild_vision import (
-        GatherUnavailable, MoveUnavailable, RecognitionError, Vision, confirm_discard_prompt, deal_next, desktop_pixels,
+        GatherUnavailable, MoveUnavailable, RecognitionError, Vision, confirm_discard_prompt, deal_next,
         dismiss_stage_rules, end_round, execute_round, same_layout, same_map, wait_for,
     )
     from statistics import median_low
@@ -613,14 +613,15 @@ def run_vision(args, configured, state, game=None):
     else:
         print("正在读取游戏窗口。按 F12 可停止。", flush=True)
         if args.auto:
-            pixels = dismiss_stage_rules(game, vision, desktop_pixels(game.screenshot()))
+            image = game.screenshot()
+            viewport = next(vision.viewports(image))
+            pixels = dismiss_stage_rules(game, vision, viewport, viewport.pixels(image))
             selected = vision.selection(pixels)
             if vision.discard_prompt(pixels):
-                confirm_discard_prompt(game, vision)
+                confirm_discard_prompt(game, vision, viewport)
                 resumed_after_discard = True
             elif selected:
-                game.click(selected)
-            game.move_pointer((1040, 685))
+                game.click(viewport.target(selected))
             time.sleep(0.5)
         frame = wait_for(game, vision, lambda new: new.settled_cards and (
                          bool(new.cards) or (args.auto and not resumed_after_discard and bool(vision.read_round(new)))),
@@ -636,7 +637,7 @@ def run_vision(args, configured, state, game=None):
     if resumed_after_discard:
         collection = MUST_MOVE
     elif args.auto and collection == MUST_MOVE:
-        badge_slots = vision.combo_slots(frame.pixels)
+        badge_slots = vision.combo_slots(frame.pixels, frame.cards)
         eligible = {card.value for card in frame.cards if card.value > 1
                     and any(abs(card.center[0] - slot) <= 14 for slot in badge_slots)}
         if len(eligible) == 1:

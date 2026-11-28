@@ -14,14 +14,17 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageGrab, ImageOps
 
 from rebuild_app import asset_path
+from rebuild_control_glyphs import CONTROL_GLYPHS
 
 
 SIZE = (1440, 900)
-BUTTONS = {"move": (1125, 758), "collect": (1307, 758), "combo": (1307, 758)}
-STAGE_RULES_CLOSE = (732, 21)
-END_ROUND = (1311, 589)
-CONFIRM_DISCARD = (1085, 630)
-CARD_SLOTS = tuple(range(84, 985, 100))
+CONTROL_REGIONS = {
+    "move": (840, 620, 1440, 880),
+    "collect": (840, 620, 1440, 880),
+    "end": (1030, 385, 1440, 720),
+    "discard": (725, 470, 1440, 815),
+    "close": (525, 0, 930, 100),
+}
 RESOURCE_NAMES = {"crystal": "结晶", "wood": "木材", "gear": "齿轮", "steel": "钢", "fire": "火"}
 
 
@@ -39,13 +42,11 @@ def content_box(image):
     width, height = image.size
     aspect = width / max(1, height)
     full = (0, 0, width, height)
-    if 1.58 <= aspect <= 1.62:
-        return full
-    gray = np.asarray(image.convert("L"), dtype=np.float32)
+    gray = np.asarray(image.convert("L"))
     if aspect > 1.62:
-        lines, limit = gray.T, width // 4
+        lines, limit = gray.T, 2 * width // 5
     else:
-        lines, limit = gray, height // 4
+        lines, limit = gray, 2 * height // 5
 
     def bar(line):
         return line.max() < 40 and line.std() < 8
@@ -55,15 +56,20 @@ def content_box(image):
         start += 1
     while len(lines) - 1 - end < limit and end > start and bar(lines[end]):
         end -= 1
-    if start == 0 and end == len(lines) - 1:
+    trailing = len(lines) - 1 - end
+    if min(start, trailing) < 3 and max(start, trailing) < max(4, len(lines) // 50):
         return full
     if aspect > 1.62:
         box = (start, 0, end + 1, height)
     else:
         box = (0, start, width, end + 1)
     trimmed = (box[2] - box[0]) / max(1, box[3] - box[1])
-    # Bars are only worth trusting when they restore the 16:10 canvas.
-    return box if abs(trimmed - 1.6) <= 0.032 else full
+    if abs(trimmed - 1.6) <= 0.04:
+        return box
+    # A wider native layout can also be letterboxed. Uniform paired borders
+    # may be removed even when the canvas inside is not exactly 16:10.
+    paired = min(start, trailing) >= 3 and abs(start - trailing) <= max(8, (start + trailing) // 4)
+    return box if paired and 1.25 <= trimmed <= 2.5 else full
 
 
 class MoveUnavailable(RecognitionError):
@@ -103,6 +109,32 @@ class Node:
     blocked: bool = False
 
 
+@dataclass(frozen=True)
+class ClickTarget:
+    point: tuple[int, int]
+    client_size: tuple[int, int]
+
+
+@dataclass(frozen=True)
+class Viewport:
+    box: tuple[int, int, int, int]
+    client_size: tuple[int, int]
+
+    def pixels(self, image):
+        if image.size != self.client_size:
+            raise RecognitionError("游戏窗口尺寸已改变，需要重新识别画面")
+        return desktop_pixels(image.crop(self.box) if self.box != (0, 0, *image.size) else image)
+
+    def target(self, point):
+        x, y = point
+        if not (0 <= x < SIZE[0] and 0 <= y < SIZE[1]):
+            raise RecognitionError("识别到的目标在游戏画面外")
+        left, top, right, bottom = self.box
+        client_x = left + min(right - left - 1, round(x * (right - left) / SIZE[0]))
+        client_y = top + min(bottom - top - 1, round(y * (bottom - top) / SIZE[1]))
+        return ClickTarget((client_x, client_y), self.client_size)
+
+
 @dataclass
 class Frame:
     pixels: np.ndarray
@@ -110,6 +142,7 @@ class Frame:
     cards: tuple[Card, ...]
     nodes: tuple[Node, ...]
     wide: bool
+    viewport: Viewport | None = None
 
     @property
     def hand(self):
@@ -117,8 +150,13 @@ class Frame:
 
     @property
     def settled_cards(self):
-        return len(self.cards) <= len(CARD_SLOTS) and all(
-            abs(card.center[0] - slot) <= 14 for card, slot in zip(self.cards, CARD_SLOTS))
+        if not self.cards:
+            return True
+        xs, ys = zip(*(card.center for card in self.cards))
+        gaps = np.diff(xs)
+        return max(ys) - min(ys) <= 12 and all(gaps >= 40) and (
+            len(gaps) <= 1 or max(gaps) - min(gaps) <= max(20, 0.2 * np.median(gaps))
+        )
 
 
 def same_layout(previous, current):
@@ -136,6 +174,11 @@ def same_map(previous, current):
 
 class Vision:
     def __init__(self):
+        self.controls = {
+            name: (np.unpackbits(np.frombuffer(bytes.fromhex(bits), np.uint8), count=w * h)
+                   .reshape(h, w).astype(np.uint8), threshold)
+            for name, (w, h, threshold, bits) in CONTROL_GLYPHS.items()
+        }
         path = asset_path("rebuild_glyphs.json")
         data = json.loads(path.read_text(encoding="utf-8"))
         round_data = data.pop("round")
@@ -331,7 +374,14 @@ class Vision:
 
     def read_round(self, frame):
         gray = cv2.cvtColor(frame.pixels, cv2.COLOR_RGB2GRAY)
-        band = gray[416:467] if frame.wide else gray[506:560]
+        end = self.control(frame.pixels, "end")
+        if frame.wide:
+            x, y = end if end is not None else (1310, 516)
+            band = gray[y-101:y-36]
+        else:
+            x, y = end if end is not None else (1310, 588)
+            band = gray[y-82:y-28]
+        dx = x - 1310
 
         def pair(left, right, min_height):
             votes = Counter()
@@ -395,72 +445,97 @@ class Vision:
                 raise RecognitionError("无法可靠读取回合数")
             return first
 
-        current = pair(1248, 1310, 28) or digit(1278, 1310)
-        total = pair(1318, 1356, 21) or digit(1318, 1337)
+        current = pair(1248+dx, 1310+dx, 28) or digit(1278+dx, 1310+dx)
+        total = pair(1318+dx, 1356+dx, 21) or digit(1318+dx, (1341 if frame.wide else 1337)+dx)
         if current > total:
             raise RecognitionError("识别出的回合数超出范围")
         return current, total
 
     def cards(self, pixels):
-        strip = pixels[705:846, 35:CARD_SLOTS[-1] + 50].astype(np.int16)
-        white = ((strip.min(axis=2) > 155) & (strip.max(axis=2) - strip.min(axis=2) < 54))
-        joined = cv2.dilate(white.astype("uint8"), np.ones((5, 13), np.uint8))
+        left, top = 15, 726
+        strip = pixels[top:866, left:1070].astype(np.int16)
+        brightness = strip.min(2)
+        neutral = strip.max(2) - brightness < 54
+        ink = (brightness > 115) & neutral
+        joined = cv2.dilate(ink.astype(np.uint8), np.ones((5, 13), np.uint8))
         _, _, boxes, _ = cv2.connectedComponentsWithStats(joined)
         found = []
+        unreadable = []
         for x, y, w, h, _ in boxes[1:]:
-            if not (15 <= w <= 53 and 34 <= h <= 62):
+            if not (y > 1 and 15 <= w <= 53 and 34 <= h <= 62):
                 continue
-            center = 35 + x + w // 2
-            if min(abs(center - slot) for slot in CARD_SLOTS) > 14:
+            window = np.s_[y:y+h, x:x+w]
+            if np.median(strip[window].mean(2)) > 115:
                 continue
-            # Digits are white on dark cards. Exclude snow and bright UI lettering.
-            if np.median(strip[y:y+h, x:x+w].mean(axis=2)) > 115:
-                continue
-            yy, xx = np.where(white[y:y+h, x:x+w])
-            if not len(xx):
-                continue
-            glyph = white[y+yy.min():y+yy.max()+1, x+xx.min():x+xx.max()+1]
-            normalized = self.normalize(glyph)
-            ranking = sorted(
-                (np.mean(normalized != template), value)
-                for value, template in self.glyphs.items()
-            )
-            distance, value = ranking[0]
-            if distance > 0.25 or ranking[1][0] - distance < 0.035:
-                raise RecognitionError("有手牌的点数无法可靠识别")
-            found.append(Card(value, (center, 705 + y + h // 2)))
+            width = w - 12  # Horizontal dilation adds six pixels per side.
+            distances = {value: 1.0 for value in self.glyphs}
+            for threshold in (115, 135, 155, 175):
+                mask = (brightness[window] > threshold) & neutral[window]
+                yy, xx = np.where(mask)
+                if len(xx) < 10 or yy.max() - yy.min() < 26:
+                    continue
+                glyph = self.normalize(mask[yy.min():yy.max()+1, xx.min():xx.max()+1])
+                for value, template in self.glyphs.items():
+                    if (value == 1 and width > 12) or (value != 1 and width < 8):
+                        continue
+                    distances[value] = min(distances[value], np.mean(glyph != template))
+            best, second = sorted(distances, key=distances.get)[:2]
+            center = int(left + x + w // 2), int(top + y + h // 2)
+            if distances[best] > 0.26 or distances[second] - distances[best] < 0.032:
+                unreadable.append(center)
+            else:
+                found.append(Card(best, center))
+        if any(any(abs(y - card.center[1]) <= 12 for card in found) or (not found and y >= 765)
+               for _, y in unreadable):
+            raise RecognitionError("有手牌的点数无法可靠识别")
         return tuple(sorted(found, key=lambda card: card.center[0]))
 
-    def read(self, image):
+    @staticmethod
+    def viewports(image):
         box = content_box(image)
-        if box != (0, 0, image.width, image.height):
-            image = image.crop(box)
-        # Wide screenshots can either letterbox the 16:10 canvas or stretch it.
-        # Read the frame with each plausible mapping; the cards and the position
-        # beam only line up for the one the client actually used.
-        candidates = [(image, False)]
-        if image.width / image.height > 1.85:
-            candidates.append((image, True))
-        if image.width / image.height > 2.05:
-            side = round(image.width * 0.049)
-            candidates.append((image.crop((side, 0, image.width-side, image.height)), True))
+        initial = Viewport(box, image.size)
+        yield initial
+        left, top, right, bottom = box
+        if (right - left) / (bottom - top) > 2.05:
+            side = round((right - left) * 0.049)
+            yield Viewport((left + side, top, right - side, bottom), image.size)
+
+    def read(self, image):
         error = None
         frames = []
-        for candidate, wide in candidates:
-            try:
-                frames.append(self.read_frame(candidate, wide))
-            except RecognitionError as exc:
-                error = exc
+        for index, viewport in enumerate(self.viewports(image)):
+            left, top, right, bottom = viewport.box
+            aspect = (right - left) / (bottom - top)
+            pixels = viewport.pixels(image)
+            for wide in ((True,) if index else (False, True) if aspect > 1.85 else (False,)):
+                try:
+                    frame = self.read_pixels(pixels, wide)
+                    frames.append(replace(frame, viewport=viewport))
+                except RecognitionError as exc:
+                    error = exc
         if len(frames) == 1:
             return frames[0]
         if frames:
-            # Two layouts read cleanly, so the ratio alone cannot tell which one
-            # the client used; guessing here would click with wrong coordinates.
-            raise RecognitionError("画面比例无法确定布局，请把游戏窗口设成 16:10")
+            verified = []
+            for frame in frames:
+                try:
+                    end = self.control(frame.pixels, "end")
+                    if end is None or frame.wide != (end[1] < 550):
+                        continue
+                    self.read_round(frame)
+                    self.read_hud(frame)
+                except RecognitionError:
+                    continue
+                verified.append(frame)
+            if len(verified) == 1:
+                return verified[0]
+            raise RecognitionError("检测到多个可能的游戏布局，无法唯一定位点击位置")
         raise error
 
     def read_frame(self, image, wide):
-        pixels = np.asarray(image.convert("RGB").resize(SIZE, Image.Resampling.BILINEAR))
+        return self.read_pixels(desktop_pixels(image), wide)
+
+    def read_pixels(self, pixels, wide):
         if self.stage_rules_panel(pixels):
             raise RecognitionError("场地规则说明还在遮挡地图")
         if self.discard_prompt(pixels):
@@ -482,24 +557,59 @@ class Vision:
 
     @staticmethod
     def stage_rules_panel(pixels):
-        header = pixels[105:129, 570:900].min(2)
-        body = pixels[145:265, 480:970].min(2)
-        return (np.mean(header > 222) > 0.66 and np.mean(body > 222) > 0.63
-                and np.count_nonzero(body < 105) >= 180)
+        center = pixels[:303, 475:970].min(2)
+        for top in range(73, 143, 12):
+            header = center[top:top+24, 95:425]
+            body = center[top+40:top+160]
+            if (np.mean(header > 222) > 0.66 and np.mean(body > 222) > 0.63
+                    and np.count_nonzero(body < 105) >= 180):
+                return True
+        return False
 
     @staticmethod
-    def stage_rules_close(pixels):
-        # Four white arms around the center distinguish the close mark from
-        # the ordinary field-effect icon in the same position.
-        white = pixels[8:33, 720:748].min(2) > 226
-        return all(np.count_nonzero(white[y:y+5, x:x+5]) >= 4
-                   for x, y in ((6, 6), (18, 5), (3, 17), (17, 15)))
+    def match_glyph(ink, template, threshold, scales):
+        """Return the center of a uniquely identified glyph, in image pixels."""
+        h, w = template.shape
+        matches = []
+        for sx, sy in scales:
+            width, height = round(w * sx), round(h * sy)
+            if width > ink.shape[1] or height > ink.shape[0]:
+                continue
+            glyph = cv2.resize(template, (width, height), interpolation=cv2.INTER_NEAREST)
+            scores = cv2.matchTemplate(ink, glyph, cv2.TM_CCOEFF_NORMED)
+            for _ in range(2):
+                _, score, _, (x, y) = cv2.minMaxLoc(scores)
+                if score < threshold:
+                    break
+                matches.append((score, x + width // 2, y + height // 2))
+                scores[max(0, y-height//2):y+height//2+1, max(0, x-width//2):x+width//2+1] = -1
+        if not matches:
+            return None
+        score, x, y = max(matches)
+        if any(score - other < 0.065 and math.dist((x, y), (cx, cy)) > max(12, w * 0.3)
+               for other, cx, cy in matches):
+            return None
+        return x, y
+
+    def control(self, pixels, name):
+        left, top, right, bottom = CONTROL_REGIONS[name]
+        template, brightness = self.controls[name]
+        ink = (pixels[top:bottom, left:right].min(2) > brightness).astype(np.uint8)
+        threshold = 0.65 if name == "close" else 0.51
+        scales = ((1, 1), (.8, 1), (1.2, 1), (1, .8), (1, 1.2), (.8, .8), (1.2, 1.2),
+                  (.68, 1), (1.36, 1), (1, .68), (.8, 1.2), (1.2, .8), (1, 1.3), (.9, 1.2),
+                  (.9, 1.3), (1.1, 1.2))
+        hit = self.match_glyph(ink, template, 0.76, ((1, 1),))
+        if hit is None:
+            hit = self.match_glyph(ink, template, threshold, scales)
+        return (hit[0] + left, hit[1] + top) if hit is not None else None
 
     @staticmethod
-    def combo_slots(pixels):
+    def combo_slots(pixels, cards):
         slots = []
-        for x in CARD_SLOTS:
-            crop = pixels[645:718, x-52:x+53].astype(np.int16)
+        for card in cards:
+            x, y = card.center
+            crop = pixels[max(0, y-148):max(0, y-75), max(0, x-52):x+53].astype(np.int16)
             r, g, b = crop.transpose(2, 0, 1)
             blue = (b > 105) & (b-r > 55) & (b-g > 55)
             _, _, boxes, _ = cv2.connectedComponentsWithStats(blue.astype("uint8"))
@@ -513,24 +623,45 @@ class Vision:
     def selection(pixels):
         # A selected card lifts and exposes a broad pale face behind its digit.
         cards = []
-        for x in CARD_SLOTS:
-            face = pixels[767:812, x-34:x+34]
-            crest = pixels[658:723, x-30:x+30].astype(np.int16)
+        left, top = 10, 700
+        bright = (pixels[top:840, left:1050].min(2) > 150).astype(np.uint8)
+        _, _, boxes, _ = cv2.connectedComponentsWithStats(bright)
+        for x, y, w, h, area in boxes[1:]:
+            if not (48 <= w <= 125 and h >= 59 and area >= 0.55 * w * h):
+                continue
+            center = int(left + x + w // 2)
+            crest = pixels[top+y-45:top+y+18, center-30:center+30].astype(np.int16)
             colored = (crest.max(2)-crest.min(2) > 85) & (crest.max(2) > 125)
-            if np.mean(face.min(2) > 150) > 0.65 and np.mean(colored) > 0.06:
-                cards.append((x, 785))
+            if colored.size and np.mean(colored) > 0.06:
+                cards.append((center, int(top + y + h // 2)))
         if len(cards) > 1:
             raise RecognitionError("画面上有多张疑似选中的牌")
         return cards[0] if cards else None
 
-    def discard_prompt(self, pixels):
-        button = pixels[612:654, 1170:1260].astype(np.int16)
-        if np.mean(button[:, :, 0]-button[:, :, 1] > 60) < 0.75:
-            return False
+    def discard_target(self, pixels):
+        footer = pixels[465:820:4, 725:1435:4].astype(np.int16)
+        if np.count_nonzero(footer[:, :, 0] - footer[:, :, 1] > 60) < 1100:
+            return None
+        target = self.control(pixels, "discard")
+        if target is None:
+            return None
+        x, y = target
+        button = pixels[y-12:y+13, x+65:x+110].astype(np.int16)
+        if not button.size or np.mean(button[:, :, 0]-button[:, :, 1] > 60) < 0.65:
+            return None
         ink = (pixels[405:443, 548:896].min(2) > 182).astype("uint8") * 255
         text = cv2.resize(ink, (87, 19), interpolation=cv2.INTER_AREA) > 50
         overlap = np.count_nonzero(text & self.discard_text)
-        return overlap / max(1, np.count_nonzero(text | self.discard_text)) > 0.77
+        if overlap / max(1, np.count_nonzero(text | self.discard_text)) > 0.77:
+            return target
+        # A scaled or translated modal may move its title along with the button.
+        region = (pixels[295:555, 330:1110].min(2) > 182).astype(np.uint8)
+        template = cv2.resize(self.discard_text.astype(np.uint8), (348, 38), interpolation=cv2.INTER_NEAREST)
+        scales = ((1, 1), (.8, 1), (1.2, 1), (1, .8), (1, 1.2), (.8, .8), (1.2, 1.2))
+        return target if self.match_glyph(region, template, 0.49, scales) is not None else None
+
+    def discard_prompt(self, pixels):
+        return self.discard_target(pixels) is not None
 
 
     def node_yield(self, gray, node, icon_height):
@@ -645,17 +776,18 @@ def desktop_pixels(image):
     return np.asarray(image.convert("RGB").resize(SIZE, Image.Resampling.BILINEAR))
 
 
-def confirm_selection(game, vision, card, button, timeout=1.25):
-    x, y = button
+def confirm_selection(game, vision, viewport, card, action, timeout=1.25):
+    control = "collect" if action == "combo" else action
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        pixels = desktop_pixels(game.screenshot())
+        pixels = viewport.pixels(game.screenshot())
         selected = vision.selection(pixels)
-        region = pixels[y-31:y+31, x-38:x+38]
-        if selected and abs(selected[0]-card.center[0]) < 43 and np.mean(region.min(2) > 180) > 0.035:
-            return
+        if selected and abs(selected[0]-card.center[0]) < 36:
+            point = vision.control(pixels, control)
+            if point is not None:
+                return viewport.target(point)
         time.sleep(0.12)
-    raise RecognitionError("选牌后未确认操作按钮亮起")
+    raise RecognitionError("选牌后未能定位可点击的操作按钮")
 
 
 class WindowsGame:
@@ -666,8 +798,7 @@ class WindowsGame:
         self.stop_file = stop_file
         self.stop_event = stop_event
         self.pointer = None
-        self.content = (0, 0, 0, 0)
-        self.content_size = None
+        self.previous_dpi = None
         self.user.SetProcessDPIAware()
         self.user.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
         self.user.FindWindowW.restype = wintypes.HWND
@@ -691,11 +822,17 @@ class WindowsGame:
         self.user.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
         self.user.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(Input), ctypes.c_int)
         self.user.SendInput.restype = wintypes.UINT
+        self.set_thread_dpi = getattr(self.user, "SetThreadDpiAwarenessContext", None)
+        if self.set_thread_dpi is not None:
+            self.set_thread_dpi.argtypes = (ctypes.c_void_p,)
+            self.set_thread_dpi.restype = ctypes.c_void_p
         self.window = self.user.FindWindowW(None, title)
         if not self.window:
             raise RecognitionError(f"找不到游戏窗口 {title}")
 
     def __enter__(self):
+        if self.set_thread_dpi is not None:
+            self.previous_dpi = self.set_thread_dpi(ctypes.c_void_p(-4))  # Per-monitor aware V2.
         self.previous = self.user.GetForegroundWindow()
         try:
             self.ensure_foreground(timeout=10 if self.follow_focus else 2)
@@ -706,9 +843,14 @@ class WindowsGame:
         return self
 
     def __exit__(self, *_):
-        if self.previous and self.previous != self.window and self.user.GetForegroundWindow() == self.window:
-            if not self.try_foreground(self.previous):
-                print("Windows 未恢复启动前的窗口。", flush=True)
+        try:
+            if self.previous and self.previous != self.window and self.user.GetForegroundWindow() == self.window:
+                if not self.try_foreground(self.previous):
+                    print("Windows 未恢复启动前的窗口。", flush=True)
+        finally:
+            if self.previous_dpi is not None:
+                self.set_thread_dpi(self.previous_dpi)
+                self.previous_dpi = None
 
     def try_foreground(self, window):
         user = self.user
@@ -768,22 +910,9 @@ class WindowsGame:
             self.window, ctypes.byref(origin)
         ):
             raise RecognitionError("读取游戏窗口尺寸失败")
-        # The client can be wider or taller than the 16:10 canvas and pad the
-        # rest with bars; locate the canvas once per window size so clicks and
-        # screenshots both address same coordinates.
-        size = (rect.right, rect.bottom)
-        if size != self.content_size:
-            screen = ImageGrab.grab(
-                bbox=(origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom),
-                all_screens=True)
-            content = content_box(screen)
-            aspect = (content[2] - content[0]) / max(1, content[3] - content[1])
-            if abs(aspect - 1.6) > 0.02:
-                self.content_size = None
-                raise RecognitionError("自动点击需要 16:10 的游戏画面，请把窗口调成 16:10")
-            self.content, self.content_size = content, size
-        left, top, right, bottom = self.content
-        return origin.x + left, origin.y + top, origin.x + right, origin.y + bottom
+        if rect.right <= 0 or rect.bottom <= 0:
+            raise RecognitionError("游戏窗口当前没有可读画面")
+        return origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom
 
     def screenshot(self):
         return ImageGrab.grab(bbox=self.bounds(), all_screens=True)
@@ -817,11 +946,18 @@ class WindowsGame:
                 return
             time.sleep(0.035)
 
-    def move_pointer(self, point):
-        self.yield_pointer()
+    def screen_point(self, target):
         left, top, right, bottom = self.bounds()
-        x = left + round(point[0] * (right-left) / SIZE[0])
-        y = top + round(point[1] * (bottom-top) / SIZE[1])
+        if (right-left, bottom-top) != target.client_size:
+            raise RecognitionError("游戏窗口尺寸已改变，停止使用旧的点击位置")
+        x, y = target.point
+        if not (0 <= x < right-left and 0 <= y < bottom-top):
+            raise RecognitionError("识别到的点击目标在窗口外")
+        return left + x, top + y
+
+    def move_pointer(self, target):
+        self.yield_pointer()
+        x, y = self.screen_point(target)
         hit = self.user.WindowFromPoint(wintypes.POINT(x, y))
         if self.user.GetAncestor(hit, 2) != self.window:
             raise RecognitionError("点击点被其他窗口遮挡")
@@ -835,12 +971,17 @@ class WindowsGame:
             raise RecognitionError("系统报告的鼠标位置与目标不符")
         self.pointer = actual
 
-    def click(self, point):
+    def click(self, target):
         while True:
-            self.move_pointer(point)
+            self.move_pointer(target)
             time.sleep(0.08)
-            self.bounds()
-            if self.cursor_position() == self.pointer:
+            current = self.screen_point(target)
+            hit = self.user.WindowFromPoint(wintypes.POINT(*current))
+            if self.user.GetAncestor(hit, 2) != self.window:
+                raise RecognitionError("点击点被其他窗口遮挡")
+            if self.cursor_position() == self.pointer and max(
+                abs(a - b) for a, b in zip(current, self.pointer)
+            ) <= 2:
                 break
         self.send_mouse(0x0002)
         try:
@@ -849,7 +990,7 @@ class WindowsGame:
             self.send_mouse(0x0004)
 
 
-def dismiss_stage_rules(game, vision, pixels):
+def dismiss_stage_rules(game, vision, viewport, pixels):
     if not vision.stage_rules_panel(pixels):
         return pixels
     deadline = time.monotonic() + 4.0
@@ -858,31 +999,33 @@ def dismiss_stage_rules(game, vision, pixels):
     while time.monotonic() < deadline:
         if vision.stage_rules_panel(pixels):
             clear_frames = 0
-            if clicks < 2 and time.monotonic() >= next_click and vision.stage_rules_close(pixels):
-                game.click(STAGE_RULES_CLOSE)
-                game.move_pointer((1040, 685))
-                next_click = time.monotonic() + 0.9
-                clicks += 1
+            if clicks < 2 and time.monotonic() >= next_click:
+                point = vision.control(pixels, "close")
+                if point is not None:
+                    game.click(viewport.target(point))
+                    next_click = time.monotonic() + 0.9
+                    clicks += 1
         else:
             clear_frames += 1
             if clear_frames == 2:
                 print("【日志】已跳过场地规则说明，开始读取地图和手牌。", flush=True)
                 return pixels
         time.sleep(0.12)
-        pixels = desktop_pixels(game.screenshot())
+        pixels = viewport.pixels(game.screenshot())
     raise RecognitionError("未能关闭开局场地规则说明")
 
 
-def confirm_discard_prompt(game, vision):
+def confirm_discard_prompt(game, vision, viewport):
     deadline = time.monotonic() + 3.0
     next_click = 0.0
     clicks = clear_frames = 0
     while time.monotonic() < deadline:
-        pixels = desktop_pixels(game.screenshot())
-        if vision.discard_prompt(pixels):
+        pixels = viewport.pixels(game.screenshot())
+        point = vision.discard_target(pixels)
+        if point is not None:
             clear_frames = 0
             if clicks < 2 and time.monotonic() >= next_click:
-                game.click(CONFIRM_DISCARD)
+                game.click(viewport.target(point))
                 clicks += 1
                 next_click = time.monotonic() + 0.8
         else:
@@ -902,16 +1045,17 @@ def wait_for(game, vision, predicate, message, timeout=8, stable=True,
     detail = ""
     while time.monotonic() < deadline:
         image = game.screenshot()
-        if skip_stage_rules:
-            pixels = desktop_pixels(image)
-            if vision.stage_rules_panel(pixels):
-                dismiss_stage_rules(game, vision, pixels)
+        if skip_stage_rules or confirm_discard:
+            viewport = next(vision.viewports(image))
+            pixels = viewport.pixels(image)
+            if skip_stage_rules and vision.stage_rules_panel(pixels):
+                dismiss_stage_rules(game, vision, viewport, pixels)
                 previous = None
                 continue
-        if confirm_discard and vision.discard_prompt(desktop_pixels(image)):
-            confirm_discard_prompt(game, vision)
-            previous = None
-            continue
+            if confirm_discard and vision.discard_prompt(pixels):
+                confirm_discard_prompt(game, vision, viewport)
+                previous = None
+                continue
         try:
             frame = vision.read(image)
             detail = f"位置 {frame.position}，手牌 {frame.hand}"
@@ -935,24 +1079,22 @@ def execute_round(game, vision, frame, action, probe_move=False):
     expected = Counter(frame.hand)
     expected[action.card] -= 1
     expected_hand = tuple(sorted(expected.elements()))
-    button = BUTTONS[action.kind]
     for attempt in range(2):
         card = next((card for card in frame.cards if card.value == action.card), None)
         if card is None:
             raise RecognitionError(f"找不到需要使用的 {action.card} 点牌")
-        slot = min(CARD_SLOTS, key=lambda x: abs(x-card.center[0]))
-        game.click((slot, 751) if abs(slot-card.center[0]) <= 38 else card.center)
+        viewport = frame.viewport
+        game.click(viewport.target(card.center))
         try:
-            confirm_selection(game, vision, card, button)
+            button = confirm_selection(game, vision, viewport, card, action.kind)
             break
         except RecognitionError:
             image = game.screenshot()
-            selected = vision.selection(desktop_pixels(image))
+            selected = vision.selection(viewport.pixels(image))
             if selected:
                 if abs(selected[0]-card.center[0]) > 43:
                     raise
-                game.click(selected)
-            game.move_pointer((1040, 685))
+                game.click(viewport.target(selected))
             fresh = wait_for(game, vision, lambda new: new.position == frame.position
                              and new.hand == frame.hand and new.settled_cards,
                              "未能确认选牌失败后的手牌", timeout=1.8, stable=False)
@@ -1005,8 +1147,19 @@ def execute_round(game, vision, frame, action, probe_move=False):
 
 
 def end_round(game, vision, frame, expected_round=None):
+    viewport = frame.viewport
+    pixels = viewport.pixels(game.screenshot())
+    if vision.discard_prompt(pixels):
+        confirm_discard_prompt(game, vision, viewport)
+        return
+    point = vision.control(pixels, "end")
+    if point is None:
+        raise RecognitionError("没有识别到「结束回合」按钮")
+    x, y = point
+
     def marker(pixels):
-        return pixels[506:560, 1260:1356].min(axis=2) < 95
+        band = pixels[y-101:y-36] if frame.wide else pixels[y-82:y-28]
+        return band[:, x-62:x+46].min(axis=2) < 95
 
     old_round = marker(frame.pixels)
 
@@ -1020,16 +1173,13 @@ def end_round(game, vision, frame, expected_round=None):
         except RecognitionError:
             return False
 
-    if vision.discard_prompt(desktop_pixels(game.screenshot())):
-        confirm_discard_prompt(game, vision)
-        return
-    game.click(END_ROUND)
+    game.click(viewport.target(point))
     deadline = time.monotonic() + 1.6
     while time.monotonic() < deadline:
         image = game.screenshot()
-        pixels = desktop_pixels(image)
+        pixels = viewport.pixels(image)
         if vision.discard_prompt(pixels):
-            confirm_discard_prompt(game, vision)
+            confirm_discard_prompt(game, vision, viewport)
             return
         if advanced(pixels):
             return
@@ -1041,14 +1191,16 @@ def end_round(game, vision, frame, expected_round=None):
         if (np.count_nonzero(old_round != marker(unchanged.pixels)) <= 50
                 and unchanged.hand == frame.hand and unchanged.position == frame.position
                 and same_map(frame, unchanged) and vision.selection(unchanged.pixels) is None):
-            game.click(END_ROUND)
+            point = vision.control(unchanged.pixels, "end")
+            if point is not None:
+                game.click(unchanged.viewport.target(point))
     except RecognitionError:
         pass
     deadline = time.monotonic() + 0.8
     while time.monotonic() < deadline:
-        pixels = desktop_pixels(game.screenshot())
+        pixels = viewport.pixels(game.screenshot())
         if vision.discard_prompt(pixels):
-            confirm_discard_prompt(game, vision)
+            confirm_discard_prompt(game, vision, viewport)
             return
         if advanced(pixels):
             return
