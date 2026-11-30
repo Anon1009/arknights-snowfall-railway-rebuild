@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageGrab, ImageOps
+from PIL import Image, ImageGrab, ImageOps
 
 from rebuild_app import asset_path
 from rebuild_control_glyphs import CONTROL_GLYPHS
@@ -172,6 +172,11 @@ def same_map(previous, current):
     )
 
 
+def unpack_glyph(sample):
+    ink = np.unpackbits(np.frombuffer(bytes.fromhex(sample), dtype=np.uint8))
+    return ink.reshape(32, 16).astype(bool)
+
+
 class Vision:
     def __init__(self):
         self.controls = {
@@ -190,13 +195,9 @@ class Vision:
             int(value): [np.array([[cell == "1" for cell in row] for row in rows]) for rows in samples]
             for value, samples in round_data.items()
         }
-        round_font = ImageFont.truetype("BOD_R.TTF", 72)
-        for value in range(10):
-            canvas = Image.new("L", (80, 105))
-            ImageDraw.Draw(canvas).text((5, 5), str(value), font=round_font, fill=255)
-            self.round_glyphs.setdefault(value, []).append(
-                self.normalize(np.asarray(canvas.crop(canvas.getbbox())) > 100)
-            )
+        font_glyphs = json.loads(asset_path("rebuild_font_glyphs.json").read_text(encoding="utf-8"))
+        for digit, sample in font_glyphs["round"].items():
+            self.round_glyphs.setdefault(int(digit), []).append(unpack_glyph(sample))
         # Game HUD samples at two thresholds, including narrow stroke variants.
         round_samples = {
             3: (
@@ -216,8 +217,7 @@ class Vision:
         }
         for digit, samples in round_samples.items():
             for sample in samples:
-                ink = np.unpackbits(np.frombuffer(bytes.fromhex(sample), dtype=np.uint8))
-                self.round_glyphs[digit].append(ink.reshape(32, 16).astype(bool))
+                self.round_glyphs[digit].append(unpack_glyph(sample))
         path = asset_path("rebuild_icons.json")
         icons = json.loads(path.read_text(encoding="utf-8"))
         self.discard_text = np.frombuffer(bytes.fromhex(icons.pop("discard_prompt")),
@@ -226,14 +226,10 @@ class Vision:
             RESOURCE_NAMES[key]: np.frombuffer(bytes.fromhex(raw), dtype=np.uint8).reshape(30, 30)
             for key, raw in icons.items()
         }
-        self.hud_glyphs = {}
-        for filename in ("arialbd.ttf", "segoeuib.ttf"):
-            font = ImageFont.truetype(filename, 64)
-            for char in "0123456789/":
-                canvas = Image.new("L", (80, 90))
-                ImageDraw.Draw(canvas).text((5, 5), char, font=font, fill=255)
-                glyph = np.asarray(canvas.crop(canvas.getbbox())) > 100
-                self.hud_glyphs.setdefault(char, []).append(self.normalize(glyph))
+        self.hud_glyphs = {
+            char: [unpack_glyph(sample) for sample in samples]
+            for char, samples in font_glyphs["hud"].items()
+        }
 
     @staticmethod
     def normalize(glyph):
@@ -339,7 +335,7 @@ class Vision:
         return nodes
 
     def map_nodes(self, pixels, wide):
-        left, top, right, bottom = 290, 210, 1060, 555
+        left, top, right, bottom = 290, 210, 1090, 555
         size = (31, 36) if wide else (30, 30)
         nodes = self.find_icons(pixels, (left, top, right, bottom), size, 0.89)
         exhausted = self.exhausted_nodes(pixels[top:bottom, left:right], left, top, size, nodes)
@@ -507,9 +503,10 @@ class Vision:
             left, top, right, bottom = viewport.box
             aspect = (right - left) / (bottom - top)
             pixels = viewport.pixels(image)
-            for wide in ((True,) if index else (False, True) if aspect > 1.85 else (False,)):
+            layouts = (True,) if index else (False, True) if aspect > 1.85 else (False,)
+            for wide in layouts:
                 try:
-                    frame = self.read_pixels(pixels, wide)
+                    frame = self.read_pixels(pixels, wide, check_edge_layout=layouts == (False,))
                     frames.append(replace(frame, viewport=viewport))
                 except RecognitionError as exc:
                     error = exc
@@ -535,12 +532,23 @@ class Vision:
     def read_frame(self, image, wide):
         return self.read_pixels(desktop_pixels(image), wide)
 
-    def read_pixels(self, pixels, wide):
+    def read_pixels(self, pixels, wide, *, check_edge_layout=False):
         if self.stage_rules_panel(pixels):
             raise RecognitionError("场地规则说明还在遮挡地图")
         if self.discard_prompt(pixels):
             raise RecognitionError("画面仍停在确认放弃手牌的弹窗")
         nodes = self.map_nodes(pixels, wide)
+        # Some 16:9 captures use the wide HUD even though the aspect ratio alone suggests the narrow HUD.
+        if check_edge_layout and any(node.x > 1045 for node in nodes):
+            end = self.control(pixels, "end")
+            if end is not None and end[1] < 550:
+                wide = True
+                nodes = self.map_nodes(pixels, wide)
+        position = self.beam_position(pixels, nodes)
+        return Frame(pixels, position, self.cards(pixels), nodes, wide)
+
+    @staticmethod
+    def beam_position(pixels, nodes):
         scores = []
         for index, node in enumerate(nodes):
             x, y = node.x, node.y
@@ -549,11 +557,30 @@ class Vision:
             sides = np.maximum(blue[:, :8].mean(1), blue[:, -8:].mean(1))
             bright = ((blue > 198) & (blue-red > 32) & (green-red > 8) &
                       (blue > sides[:, None]+22))
-            scores.append((np.sum(bright[:, 17:30]), index))
+            scores.append((np.count_nonzero(bright[:, 17:30]), index))
         (strength, position), (next_strength, _) = sorted(scores, reverse=True)[:2]
-        if strength < 85 or strength < next_strength * 1.5:
-            raise RecognitionError("找不到唯一的蓝色位置光柱")
-        return Frame(pixels, position, self.cards(pixels), nodes, wide)
+        if strength >= 85:
+            if strength >= next_strength * 1.5:
+                return position
+        else:
+            scores = []
+            for index, node in enumerate(nodes):
+                x, y = node.x, node.y
+                # Inspect the shaft above the scenery to distinguish pale beams from blue crystals.
+                field = pixels[y-150:y-80, x-23:x+24].astype(np.int16)
+                red, green, blue = field.transpose(2, 0, 1)
+                chroma = blue - red
+                sides = np.maximum(np.median(chroma[:, :8], axis=1), np.median(chroma[:, -8:], axis=1))
+                cyan = ((blue > 190) & (chroma >= 10) & (green-red > 1) &
+                        (chroma > sides[:, None]+6))
+                _, _, components, _ = cv2.connectedComponentsWithStats(cyan[:, 14:33].astype(np.uint8))
+                area = max((area for _, _, width, height, area in components[1:]
+                            if width >= 3 and height >= 28), default=0)
+                scores.append((area, index))
+            (strength, position), (next_strength, _) = sorted(scores, reverse=True)[:2]
+            if strength >= 100 and strength >= next_strength * 1.5:
+                return position
+        raise RecognitionError("找不到唯一的蓝色位置光柱")
 
     @staticmethod
     def stage_rules_panel(pixels):

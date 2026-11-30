@@ -57,7 +57,7 @@ python rebuild_planner.py .\game.json --screenshot .\screen.png
 | `rebuild_overlay.py` | 置顶日志、启动和中断控制 |
 | `rebuild_icon_templates.py` | 从自备截图更新已有图标模板 |
 
-识别资产、实机记录和 EXE 独立管理。Windows 单文件发布版使用 PyInstaller，运行时会临时解包依赖。打包时需单独提供运行配置和识别资产。
+识别资产、实机记录和 EXE 独立管理。Windows 单文件发布版使用 PyInstaller，运行时会临时解包依赖。打包时需单独提供运行配置和识别资产，并用 `--add-data "rebuild_font_glyphs.json;."` 将仓库里的数字模板一同打包。运行识别无需安装 Bodoni MT、Arial Bold 或 Segoe UI Bold。
 
 ## 许可证
 
